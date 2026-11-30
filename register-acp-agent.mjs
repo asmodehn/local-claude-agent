@@ -83,15 +83,32 @@ function register(configFile, name, entry) {
   }
 }
 
+/** The same agent started behind acp-proxy, under its own name so the direct entry stays. */
+function behindProxy(agent, proxy, entry) {
+  const logDir = join(homedir(), ".local", "state", "acp-proxy");
+  fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+  return {
+    ...entry,
+    command: launchPath(proxy),
+    args: ["--", entry.command, ...entry.args],
+    env: { ...entry.env, ACP_PROXY_LOG: join(logDir, `${agent}.log`) },
+  };
+}
+
 try {
-  const [agent, file, extra, ...rest] = process.argv.slice(2);
+  let args = process.argv.slice(2);
+  let proxy;
+  if (args[0] === "--proxy") [, proxy, ...args] = args;
+  const [agent, file, extra, ...rest] = args;
   if (!Object.hasOwn(agentNames, agent) || !file || rest.length ||
       (agent === "opencode" && extra !== undefined) || (agent === "claude" && !extra)) {
-    throw new Error("Usage: node register-acp-agent.mjs codex <codex-acp> [codex] | opencode <opencode>");
+    throw new Error("Usage: node register-acp-agent.mjs [--proxy <acp-proxy>] codex <codex-acp> [codex] | opencode <opencode>");
   }
   const configFile = join(homedir(), ".jetbrains", "acp.json");
-  register(configFile, agentNames[agent], agentEntry(agent, file, extra));
-  console.log(`Registered '${agentNames[agent]}' in ${configFile}`);
+  const name = proxy ? `${agentNames[agent]} via proxy` : agentNames[agent];
+  const entry = agentEntry(agent, file, extra);
+  register(configFile, name, proxy ? behindProxy(agent, proxy, entry) : entry);
+  console.log(`Registered '${name}' in ${configFile}`);
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

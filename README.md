@@ -65,6 +65,22 @@ node register-acp-agent.mjs opencode "$(command -v opencode)"
 On Windows, use `node register-acp-agent.mjs opencode (Get-Command opencode.exe).Source`
 in PowerShell. JetBrains starts the executable with [`acp`](https://opencode.ai/docs/cli/acp/).
 
+### Behind the ACP proxy (prototype)
+
+`proxy/` holds `acp-proxy`, which runs any ACP agent and forwards every message unchanged in
+both directions. The features shared by every agent will be built into it. Build it with
+`cargo build --release --manifest-path proxy/Cargo.toml`, then add `--proxy` and its path
+before the agent in any registration command above:
+
+```bash
+node register-acp-agent.mjs --proxy "$PWD/proxy/target/release/acp-proxy" opencode "$(command -v opencode)"
+```
+
+This registers a separate entry, `OpenCode (ACP) via proxy`, beside the direct one. The proxy
+logs one line per message (direction, method, id, size; never the content) to
+`~/.local/state/acp-proxy/<agent>.log`. To try an agent without an IDE:
+`cargo run --manifest-path proxy/Cargo.toml --example probe -- proxy/target/release/acp-proxy -- opencode acp`.
+
 ## Which Claude Code runs
 
 The agent's SDK bundles its own Claude Code CLI, a second binary at another path that lags the

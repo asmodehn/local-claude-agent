@@ -12,6 +12,14 @@ fn proxy() -> Command {
     Command::new(env!("CARGO_BIN_EXE_acp-proxy"))
 }
 
+fn read_log(path: &PathBuf) -> Vec<serde_json::Value> {
+    let log = std::fs::read_to_string(path).unwrap();
+    let _ = std::fs::remove_file(path);
+    log.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
 fn temp_log(name: &str) -> PathBuf {
     let path =
         std::env::temp_dir().join(format!("acp-proxy-test-{}-{name}.log", std::process::id()));
@@ -58,10 +66,15 @@ fn forwards_unchanged_and_logs_both_directions() {
     let expected: String = messages.iter().map(|m| format!("{m}\n")).collect();
     assert!(output == expected, "the messages came back changed");
 
-    let log = std::fs::read_to_string(&log).unwrap();
-    let entries: Vec<serde_json::Value> = log
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+    let path = log;
+    let log = std::fs::read_to_string(&path).unwrap();
+    let entries = read_log(&path);
+    let events: Vec<_> = entries.iter().filter_map(|e| e["event"].as_str()).collect();
+    assert_eq!(events, ["agent_started", "agent_exited"], "{log}");
+    assert!(entries[0]["agent_pid"].is_u64());
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|e| e["event"].is_null())
         .collect();
     assert_eq!(
         entries.len(),
@@ -92,6 +105,54 @@ fn forwards_unchanged_and_logs_both_directions() {
     assert!(
         !log.contains("do-not-log-me") && !log.contains("xxxx"),
         "the log holds message content:\n{log}"
+    );
+}
+
+#[test]
+fn logs_each_prompt_turn_and_the_agent_exit_as_events_without_content() {
+    let log = temp_log("events");
+    // The agent fails the first prompt and ends the second, as a real one would.
+    let agent = r#"read a; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"secret detail"}}'
+read b; echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'; exit 4"#;
+    let prompt = |id: u32| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"session/prompt","params":{{"sessionId":"s-{id}","prompt":[{{"type":"text","text":"secret prompt"}}]}}}}"#
+        )
+    };
+    let mut child = proxy()
+        .args(["--log", log.to_str().unwrap(), "--", "sh", "-c", agent])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}\n{}", prompt(1), prompt(2)).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(4));
+
+    let events: Vec<_> = read_log(&log)
+        .into_iter()
+        .filter(|e| !e["event"].is_null())
+        .collect();
+    let text = format!("{events:?}");
+    assert!(!text.contains("secret"), "{text}");
+    let pick = |e: &serde_json::Value| {
+        serde_json::json!([
+            e["event"],
+            e["session"],
+            e["error"],
+            e["stop_reason"],
+            e["code"]
+        ])
+    };
+    let events: Vec<_> = events.iter().map(pick).collect();
+    assert_eq!(
+        events,
+        [
+            serde_json::json!(["agent_started", null, null, null, null]),
+            serde_json::json!(["turn_failed", "s-1", -32603, null, null]),
+            serde_json::json!(["turn_ended", "s-2", null, "end_turn", null]),
+            serde_json::json!(["agent_exited", null, null, null, 4]),
+        ]
     );
 }
 
@@ -164,6 +225,7 @@ fn passes_sigterm_to_the_agent() {
         "the proxy ends with the agent's code"
     );
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "got-term\n");
+    let _ = std::fs::remove_file(&marker);
 }
 
 #[test]

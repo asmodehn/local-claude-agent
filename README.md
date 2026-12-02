@@ -78,7 +78,9 @@ node register-acp-agent.mjs --proxy "$PWD/proxy/target/release/acp-proxy" openco
 
 This registers a separate entry, `OpenCode (ACP) via proxy`, beside the direct one. The proxy
 logs one line per message (direction, method, id, size; never the content) to
-`~/.local/state/acp-proxy/<agent>.log`. To try an agent without an IDE:
+`~/.local/state/acp-proxy/<agent>.log`, with the same events for every agent: `agent_started`
+(the proxy's pid, which the IDE log shows, and the agent's), `turn_ended` (session, stop
+reason), `turn_failed` (session, error code) and `agent_exited` (exit code). To try an agent without an IDE:
 `cargo run --manifest-path proxy/Cargo.toml --example probe -- proxy/target/release/acp-proxy -- opencode acp`.
 
 ## Which Claude Code runs

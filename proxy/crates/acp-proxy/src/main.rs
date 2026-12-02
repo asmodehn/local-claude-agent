@@ -3,9 +3,10 @@
 //! Starts the agent and stands between it and the ACP client: each newline-delimited message
 //! is forwarded byte for byte in both directions, and one line per message is appended to the
 //! log (direction, JSON-RPC method and id, size; never the content, which holds prompts and
-//! code). Without `--log`, `ACP_PROXY_LOG` names the log file; with neither, nothing is logged.
-//! The agent's stderr is the proxy's stderr. The proxy ends with the agent's exit code, and a
-//! SIGTERM or SIGINT it receives is passed on to the agent.
+//! code), with the events every agent logs alike: its start, each prompt turn's end and the
+//! agent's exit. Without `--log`, `ACP_PROXY_LOG` names the log file; with neither, nothing is
+//! logged. The agent's stderr is the proxy's stderr. The proxy ends with the agent's exit
+//! code, and a SIGTERM or SIGINT it receives is passed on to the agent.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -13,31 +14,36 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use acp_features::{Direction, Events};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 const USAGE: &str = "usage: acp-proxy [--log <file>] -- <agent command> [args...]";
 
-#[derive(Clone, Copy)]
-enum Direction {
-    ClientToAgent,
-    AgentToClient,
+struct Recorder {
+    file: Mutex<File>,
+    events: Mutex<Events>,
 }
 
-impl Direction {
-    fn label(self) -> &'static str {
-        match self {
-            Direction::ClientToAgent => "client>agent",
-            Direction::AgentToClient => "agent>client",
-        }
+type Log = Option<Arc<Recorder>>;
+
+/// Appends one entry, stamped with the time and the proxy's pid (the pid the client knows).
+fn write_entry(log: &Log, mut entry: serde_json::Value) {
+    let Some(recorder) = log else { return };
+    entry["time_ms"] = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+        .into();
+    entry["pid"] = std::process::id().into();
+    if let Ok(mut file) = recorder.file.lock() {
+        let _ = writeln!(file, "{entry}");
     }
 }
 
-type Log = Option<Arc<Mutex<File>>>;
-
-/// One log line for one message: what it is, never what it says.
+/// One log line for one message: what it is, never what it says; then the event it completes.
 fn log_message(log: &Log, direction: Direction, line: &[u8]) {
-    let Some(file) = log else { return };
+    let Some(recorder) = log else { return };
     let message: Option<serde_json::Value> = serde_json::from_slice(line).ok();
     let field = |name: &str| message.as_ref().and_then(|m| m.get(name)).cloned();
     let kind = match (field("method"), field("id")) {
@@ -46,18 +52,23 @@ fn log_message(log: &Log, direction: Direction, line: &[u8]) {
         (None, Some(_)) => "response",
         (None, None) => "unparsed",
     };
-    let entry = serde_json::json!({
-        "time_ms": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
-        "pid": std::process::id(),
-        "dir": direction.label(),
-        "kind": kind,
-        "method": field("method"),
-        "id": field("id"),
-        "error": message.as_ref().and_then(|m| m.get("error")).map(|e| e.get("code").cloned()),
-        "bytes": line.len(),
+    write_entry(
+        log,
+        serde_json::json!({
+            "dir": direction.label(),
+            "kind": kind,
+            "method": field("method"),
+            "id": field("id"),
+            "error": message.as_ref().and_then(|m| m.get("error")).map(|e| e.get("code").cloned()),
+            "bytes": line.len(),
+        }),
+    );
+    let event = message.as_ref().and_then(|message| {
+        let mut events = recorder.events.lock().ok()?;
+        events.observe(direction, message)
     });
-    if let Ok(mut file) = file.lock() {
-        let _ = writeln!(file, "{entry}");
+    if let Some(event) = event {
+        write_entry(log, event);
     }
 }
 
@@ -76,13 +87,14 @@ async fn forward(
         if from.read_until(b'\n', &mut line).await? == 0 {
             break;
         }
-        to.write_all(&line).await?;
-        to.flush().await?;
+        // Logged before it is passed on, so a prompt is always seen before its reply.
         let message = line.strip_suffix(b"\n").unwrap_or(&line);
         let message = message.strip_suffix(b"\r").unwrap_or(message);
         if !message.is_empty() {
             log_message(&log, direction, message);
         }
+        to.write_all(&line).await?;
+        to.flush().await?;
     }
     to.flush().await
 }
@@ -116,7 +128,10 @@ fn open_log(path: Option<String>) -> std::io::Result<Log> {
     options.create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    Ok(Some(Arc::new(Mutex::new(options.open(path)?))))
+    Ok(Some(Arc::new(Recorder {
+        file: Mutex::new(options.open(path)?),
+        events: Mutex::new(Events::default()),
+    })))
 }
 
 #[cfg(unix)]
@@ -199,6 +214,7 @@ async fn run() -> i32 {
     let (Some(agent_in), Some(agent_out)) = (agent.stdin.take(), agent.stdout.take()) else {
         unreachable!("both pipes were requested");
     };
+    write_entry(&log, acp_features::agent_started(agent.id()));
     // The client side ends when the client closes our stdin; the agent then sees its own stdin
     // close. Nothing waits on it: a client still connected must not keep a dead agent's proxy up.
     tokio::spawn(forward(
@@ -211,7 +227,7 @@ async fn run() -> i32 {
         agent_out,
         tokio::io::stdout(),
         Direction::AgentToClient,
-        log,
+        log.clone(),
     ));
 
     let status = loop {
@@ -230,11 +246,13 @@ async fn run() -> i32 {
     };
     // Everything the agent wrote before it exited still reaches the client.
     let _ = to_client.await;
-    match status {
+    let code = match status {
         Ok(status) => exit_code(status),
         Err(error) => {
             eprintln!("acp-proxy: lost the agent: {error}");
             1
         }
-    }
+    };
+    write_entry(&log, acp_features::agent_exited(code));
+    code
 }

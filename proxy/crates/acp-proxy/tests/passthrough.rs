@@ -111,8 +111,8 @@ fn forwards_unchanged_and_logs_both_directions() {
 #[test]
 fn logs_each_prompt_turn_and_the_agent_exit_as_events_without_content() {
     let log = temp_log("events");
-    // The agent fails the first prompt and ends the second, as a real one would.
-    let agent = r#"read a; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"secret detail"}}'
+    // The agent fails the first prompt at a usage limit and ends the second, as a real one would.
+    let agent = r#"read a; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"secret detail","data":{"codexErrorInfo":"usageLimitExceeded"}}}'
 read b; echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'; exit 4"#;
     let prompt = |id: u32| {
         format!(
@@ -150,6 +150,7 @@ read b; echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'; exit
         [
             serde_json::json!(["agent_started", null, null, null, null]),
             serde_json::json!(["turn_failed", "s-1", -32603, null, null]),
+            serde_json::json!(["usage_limit", "s-1", null, null, null]),
             serde_json::json!(["turn_ended", "s-2", null, "end_turn", null]),
             serde_json::json!(["agent_exited", null, null, null, 4]),
         ]

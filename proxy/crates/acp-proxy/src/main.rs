@@ -42,7 +42,7 @@ fn write_entry(log: &Log, mut entry: serde_json::Value) {
     }
 }
 
-/// One log line for one message: what it is, never what it says; then the event it completes.
+/// One log line for one message: what it is, never what it says; then the events it completes.
 fn log_message(log: &Log, direction: Direction, line: &[u8]) {
     let Some(recorder) = log else { return };
     let message: Option<serde_json::Value> = serde_json::from_slice(line).ok();
@@ -64,11 +64,11 @@ fn log_message(log: &Log, direction: Direction, line: &[u8]) {
             "bytes": line.len(),
         }),
     );
-    let event = message.as_ref().and_then(|message| {
-        let mut events = recorder.events.lock().ok()?;
-        events.observe(direction, message)
-    });
-    if let Some(event) = event {
+    let events = match (message, recorder.events.lock()) {
+        (Some(message), Ok(mut events)) => events.observe(direction, &message),
+        _ => Vec::new(),
+    };
+    for event in events {
         write_entry(log, event);
     }
 }

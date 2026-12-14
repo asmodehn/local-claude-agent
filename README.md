@@ -76,7 +76,12 @@ before the agent in any registration command above:
 node register-acp-agent.mjs --proxy "$PWD/proxy/target/release/acp-proxy" opencode "$(command -v opencode)"
 ```
 
-This registers a separate entry, `OpenCode (ACP) via proxy`, beside the direct one. The proxy
+This registers a separate entry, `OpenCode (ACP) via proxy`, beside the direct one. Through the
+proxy, a reply's text reaches the IDE at its next tool call or the end of the turn rather than
+as it streams (thinking still streams),
+and a draft that a Stop hook refused (the agent then writes it again) is dropped, so the IDE
+shows only the rewrite. A rewrite that starts with a tool call still shows its draft, and so
+does a refused reply in work the agent starts on its own, outside a prompt. The proxy
 logs one line per message (direction, method, id, size; never the content) to
 `~/.local/state/acp-proxy/<agent>.log`, with the same events for every agent: `agent_started`
 (the proxy's pid, which the IDE log shows, and the agent's), `turn_ended` (session, stop

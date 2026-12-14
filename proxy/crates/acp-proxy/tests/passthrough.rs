@@ -34,7 +34,7 @@ fn forwards_unchanged_and_logs_both_directions() {
     let messages = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#
             .to_string(),
-        r#"{"jsonrpc":"2.0","method":"_jetbrains/extension","params":{"text":"café — résumé Ω"}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m-1","content":{"type":"text","text":"café — résumé Ω"}}}}"#
             .to_string(),
         r#"{"jsonrpc":"2.0","id":"a-7","result":{"secret":"do-not-log-me"}}"#.to_string(),
         r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"boom"}}"#.to_string(),
@@ -97,13 +97,15 @@ fn forwards_unchanged_and_logs_both_directions() {
             "{direction}"
         );
         assert_eq!(seen[0]["method"], "initialize");
-        assert_eq!(seen[1]["method"], "_jetbrains/extension");
+        assert_eq!(seen[1]["method"], "session/update");
+        assert_eq!(seen[1]["update"], "agent_message_chunk");
+        assert_eq!(seen[1]["message_id"], "m-1");
         assert_eq!(seen[2]["id"], "a-7");
         assert_eq!(seen[3]["error"], -32603);
         assert_eq!(seen[5]["bytes"], messages[5].len());
     }
     assert!(
-        !log.contains("do-not-log-me") && !log.contains("xxxx"),
+        !log.contains("do-not-log-me") && !log.contains("xxxx") && !log.contains("caf"),
         "the log holds message content:\n{log}"
     );
 }
@@ -155,6 +157,55 @@ read b; echo '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}'; exit
             serde_json::json!(["agent_exited", null, null, null, 4]),
         ]
     );
+}
+
+#[test]
+fn a_draft_a_stop_hook_replaced_is_not_sent_and_held_text_is_sent_at_the_end() {
+    let log = temp_log("hold");
+    // A turn: a draft, its rewrite under a new message id, then text left waiting when the
+    // agent ends without replying to the prompt.
+    let chunk = |id: &str, text: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"agent_message_chunk","messageId":"{id}","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+        )
+    };
+    let agent = format!(
+        "read a; echo '{}'; echo '{}'; echo '{}'",
+        chunk("m1", "draft"),
+        chunk("m2", "rewrite"),
+        chunk("m2", "more")
+    );
+    let mut child = proxy()
+        .args(["--log", log.to_str().unwrap(), "--", "sh", "-c", &agent])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{{"sessionId":"s","prompt":[]}}}}"#
+    )
+    .unwrap();
+    let mut output = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(!output.contains("draft"), "{output}");
+    assert!(
+        output.contains("rewrite") && output.contains("more"),
+        "{output}"
+    );
+    let dropped: Vec<_> = read_log(&log)
+        .into_iter()
+        .filter(|e| e["event"] == "draft_dropped")
+        .collect();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0]["message_id"], "m1");
 }
 
 #[test]

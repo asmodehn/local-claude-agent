@@ -1,7 +1,8 @@
 //! `acp-proxy [--log <file>] -- <agent command> [args...]`
 //!
 //! Starts the agent and stands between it and the ACP client: each newline-delimited message
-//! is forwarded byte for byte in both directions, and one line per message is appended to the
+//! is forwarded byte for byte in both directions (the agent's reply text waits for its message
+//! to settle, and a draft a stop hook replaced is dropped: see `acp_features::Hold`), and one line per message is appended to the
 //! log (direction, JSON-RPC method and id, size; never the content, which holds prompts and
 //! code), with the events every agent logs alike: its start, each prompt turn's end and the
 //! agent's exit. Without `--log`, `ACP_PROXY_LOG` names the log file; with neither, nothing is
@@ -14,7 +15,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use acp_features::{Direction, Events};
+use acp_features::{Direction, Events, Hold};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -62,6 +63,9 @@ fn log_message(log: &Log, direction: Direction, line: &[u8]) {
             "id": field("id"),
             "error": message.as_ref().and_then(|m| m.get("error")).map(|e| e.get("code").cloned()),
             "bytes": line.len(),
+            // A session update's kind and message id say how a reply streamed, not what it said.
+            "update": message.as_ref().map(|m| &m["params"]["update"]["sessionUpdate"]),
+            "message_id": message.as_ref().map(|m| &m["params"]["update"]["messageId"]),
         }),
     );
     let events = match (message, recorder.events.lock()) {
@@ -73,13 +77,15 @@ fn log_message(log: &Log, direction: Direction, line: &[u8]) {
     }
 }
 
-/// Copies newline-delimited messages from `from` to `to` unchanged, logging each one. Ends at
-/// end of input; dropping `to` then closes it, so the other side sees the end too.
+/// Copies newline-delimited messages from `from` to `to` unchanged, logging each one; from the
+/// agent, through the hold, which may delay a line or drop a replaced draft. Ends at end of
+/// input; dropping `to` then closes it, so the other side sees the end too.
 async fn forward(
     from: impl AsyncRead + Unpin,
     mut to: impl AsyncWrite + Unpin,
     direction: Direction,
     log: Log,
+    hold: Arc<Mutex<Hold>>,
 ) -> std::io::Result<()> {
     let mut from = BufReader::new(from);
     let mut line = Vec::new();
@@ -94,8 +100,33 @@ async fn forward(
         if !message.is_empty() {
             log_message(&log, direction, message);
         }
-        to.write_all(&line).await?;
+        let parsed: Option<serde_json::Value> = serde_json::from_slice(message).ok();
+        let lines = match (direction, hold.lock()) {
+            (Direction::ClientToAgent, Ok(mut hold)) => {
+                if let Some(parsed) = &parsed {
+                    hold.from_client(parsed);
+                }
+                vec![line.clone()]
+            }
+            (Direction::AgentToClient, Ok(mut hold)) => {
+                let (lines, dropped) = hold.from_agent(&line, parsed.as_ref());
+                if let Some(event) = dropped {
+                    write_entry(&log, event);
+                }
+                lines
+            }
+            (_, Err(_)) => vec![line.clone()],
+        };
+        for line in lines {
+            to.write_all(&line).await?;
+        }
         to.flush().await?;
+    }
+    if direction == Direction::AgentToClient {
+        let waiting = hold.lock().map(|mut hold| hold.release_all());
+        for line in waiting.unwrap_or_default() {
+            to.write_all(&line).await?;
+        }
     }
     to.flush().await
 }
@@ -218,17 +249,20 @@ async fn run() -> i32 {
     write_entry(&log, acp_features::agent_started(agent.id()));
     // The client side ends when the client closes our stdin; the agent then sees its own stdin
     // close. Nothing waits on it: a client still connected must not keep a dead agent's proxy up.
+    let hold = Arc::new(Mutex::new(Hold::default()));
     tokio::spawn(forward(
         tokio::io::stdin(),
         agent_in,
         Direction::ClientToAgent,
         log.clone(),
+        hold.clone(),
     ));
     let to_client = tokio::spawn(forward(
         agent_out,
         tokio::io::stdout(),
         Direction::AgentToClient,
         log.clone(),
+        hold,
     ));
 
     let status = loop {

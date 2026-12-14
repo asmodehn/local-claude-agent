@@ -3,7 +3,7 @@
 //! No I/O lives here, so the crate can join the goose fork's workspace unchanged: the proxy
 //! in this repository and goose's ACP provider both call it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -144,6 +144,163 @@ pub fn typed_usage_limit(meta: &Value) -> Option<Value> {
     let no_action = failure["actions"].as_array().is_some_and(Vec::is_empty);
     (failure["category"] == "limit" && failure["severity"] == "error" && no_action)
         .then(|| json!({"kind": "quota_exhausted", "resets_at": null}))
+}
+
+/// Holds an agent's reply text while its prompt turn runs, so a draft that a stop hook (an
+/// agent-side check that refuses a reply and makes the agent write it again) replaced never
+/// reaches the client. A hook's block has no message of its own on the wire; what shows it is
+/// the agent's next message: a text message with a new `messageId`, with no tool call since the
+/// last one (measured with claude-agent-acp 0.113.0 and a Stop hook, 2026-12-02).
+///
+/// - During a turn, a session's updates wait in order; thinking goes on live.
+/// - A text message with a new id drops the waiting text of the earlier one: the replaced draft.
+/// - What ends a message (any update but text, thinking, usage and the session's title, mode,
+///   options or commands; a request such as a permission request; the turn's reply) sends
+///   everything waiting first, then itself. Outside a turn nothing waits.
+/// - A subagent's updates pass straight through: they neither end nor replace the main
+///   conversation's message.
+/// - Text without a `messageId` is never dropped, nor any text of a turn after the client sent
+///   that session something during it (a steering message, another prompt).
+///
+/// Cost: text appears at the next tool call or the turn's end, not as it streams. Misses: a
+/// rewrite that starts with a tool call releases its draft first, a background task's tool
+/// update in the middle of a draft releases the part before it, and nothing is held outside a
+/// prompt turn (work the agent starts itself, such as answering a background task). Possible false drop,
+/// not seen: Claude Code continuing a reply cut by its output token limit writes the rest as
+/// a new message, so the first part would be dropped.
+type Waiting = Vec<(Vec<u8>, Option<String>)>;
+
+#[derive(Default)]
+pub struct Hold {
+    /// Prompt requests waiting for their reply: JSON-RPC id -> session id.
+    turns: HashMap<String, String>,
+    /// Per session: the waiting lines, each with its text message id when it is text.
+    waiting: HashMap<String, Waiting>,
+    /// Sessions the client sent something during their turn: nothing of theirs is dropped
+    /// until the turn's reply.
+    steered: HashSet<String>,
+}
+
+impl Hold {
+    /// A message from the client: a prompt starts a turn. Anything the client sends a session
+    /// during its turn (a steering message, another prompt) stops all dropping in it until the
+    /// turn's reply: the agent's next message may answer it, and is no rewrite.
+    pub fn from_client(&mut self, message: &Value) {
+        if let Some(session) = message["params"]["sessionId"].as_str() {
+            if self.turns.values().any(|s| s == session) {
+                self.steered.insert(session.to_string());
+                for (_, text) in self.waiting.entry(session.to_string()).or_default() {
+                    *text = None;
+                }
+            }
+        }
+        if message["method"] == "session/prompt" {
+            if let (Some(id), Some(session)) =
+                (message.get("id"), message["params"]["sessionId"].as_str())
+            {
+                self.turns.insert(id.to_string(), session.to_string());
+            }
+        }
+    }
+
+    /// A line from the agent: the lines to send the client now, in order, and the event of a
+    /// draft dropped, if one was.
+    pub fn from_agent(
+        &mut self,
+        line: &[u8],
+        message: Option<&Value>,
+    ) -> (Vec<Vec<u8>>, Option<Value>) {
+        let Some(message) = message else {
+            return (vec![line.to_vec()], None);
+        };
+        let reply_to = message
+            .get("id")
+            .filter(|_| message.get("method").is_none());
+        if let Some(session) = reply_to.and_then(|id| self.turns.remove(&id.to_string())) {
+            if !self.turns.values().any(|s| *s == session) {
+                self.steered.remove(&session);
+            }
+            return (self.release(&session, line), None);
+        }
+        let Some(session) = message["params"]["sessionId"].as_str() else {
+            return (vec![line.to_vec()], None);
+        };
+        if !self.turns.values().any(|s| s == session) {
+            return (self.release(session, line), None);
+        }
+        if message["method"] != "session/update" {
+            // A request (a permission request) ends the message; a notification (a session list
+            // change) says nothing about it.
+            return if message.get("id").is_some() {
+                (self.release(session, line), None)
+            } else {
+                (vec![line.to_vec()], None)
+            };
+        }
+        let update = &message["params"]["update"];
+        if !update["_meta"]["claudeCode"]["parentToolUseId"].is_null() {
+            // A subagent's update (claude-agent-acp stamps them): another conversation, which
+            // neither ends nor replaces the main one's message.
+            return (vec![line.to_vec()], None);
+        }
+        let waiting = self.waiting.entry(session.to_string()).or_default();
+        match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => {
+                let id = update["messageId"]
+                    .as_str()
+                    .filter(|_| !self.steered.contains(session))
+                    .map(String::from);
+                let draft = waiting
+                    .iter()
+                    .find_map(|(_, text)| text.clone().filter(|_| id.is_some() && *text != id));
+                if draft.is_some() {
+                    waiting.retain(|(_, text)| text.is_none() || *text == id);
+                }
+                waiting.push((line.to_vec(), id));
+                let event = draft.map(|draft| {
+                    json!({"event": "draft_dropped", "session": session, "message_id": draft})
+                });
+                (Vec::new(), event)
+            }
+            // Thinking streams live: it is never a draft the user is shown twice.
+            Some("agent_thought_chunk") => (vec![line.to_vec()], None),
+            // What says nothing about the agent's work (usage, the session's title, mode,
+            // options or commands) waits in order: delayed, never lost, and it does not end the
+            // message.
+            Some(
+                "usage_update"
+                | "session_info_update"
+                | "current_mode_update"
+                | "config_option_update"
+                | "available_commands_update",
+            ) => {
+                waiting.push((line.to_vec(), None));
+                (Vec::new(), None)
+            }
+            // Anything else ends the message: a tool call, a plan, a subagent or background task
+            // started (an Agent call reaches a client with native subagent sessions as
+            // `subagent_spawned`, not as a tool call), and any kind not listed here, so an
+            // unknown kind shows a draft rather than drops an answer.
+            _ => (self.release(session, line), None),
+        }
+    }
+
+    /// Everything still waiting, when the agent's output ends.
+    pub fn release_all(&mut self) -> Vec<Vec<u8>> {
+        self.waiting
+            .drain()
+            .flat_map(|(_, lines)| lines.into_iter().map(|(line, _)| line))
+            .collect()
+    }
+
+    fn release(&mut self, session: &str, line: &[u8]) -> Vec<Vec<u8>> {
+        let waiting = self.waiting.remove(session).unwrap_or_default();
+        waiting
+            .into_iter()
+            .map(|(line, _)| line)
+            .chain(std::iter::once(line.to_vec()))
+            .collect()
+    }
 }
 
 pub fn agent_started(agent_pid: Option<u32>) -> Value {
@@ -317,6 +474,244 @@ mod tests {
             );
         }
         assert_eq!(typed_usage_limit(&Value::Null), None);
+    }
+
+    fn chunk(kind: &str, message_id: Option<&str>) -> Value {
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+            "update": {"sessionUpdate": kind, "messageId": message_id,
+                       "content": {"type": "text", "text": "words"}}}})
+    }
+
+    /// Feeds the agent's messages through a hold, returning what the client receives as
+    /// (update kind or reply, message id) pairs, and the number of drafts dropped.
+    fn client_sees(hold: &mut Hold, agent: &[Value]) -> (Vec<(String, Value)>, usize) {
+        let mut seen = Vec::new();
+        let mut dropped = 0;
+        for message in agent {
+            let line = message.to_string().into_bytes();
+            let (lines, event) = hold.from_agent(&line, Some(message));
+            dropped += usize::from(event.is_some());
+            for line in lines {
+                let sent: Value = serde_json::from_slice(&line).unwrap();
+                let update = &sent["params"]["update"];
+                let kind = update["sessionUpdate"]
+                    .as_str()
+                    .or(sent["method"].as_str())
+                    .unwrap_or("reply");
+                seen.push((kind.to_string(), update["messageId"].clone()));
+            }
+        }
+        (seen, dropped)
+    }
+
+    fn pair(kind: &str, id: Option<&str>) -> (String, Value) {
+        (kind.to_string(), json!(id))
+    }
+
+    #[test]
+    fn a_draft_replaced_in_its_turn_never_reaches_the_client() {
+        let mut hold = Hold::default();
+        hold.from_client(&prompt(json!(1), "s1"));
+        let (seen, dropped) = client_sees(
+            &mut hold,
+            &[
+                chunk("agent_thought_chunk", None),
+                chunk("agent_message_chunk", Some("draft")),
+                chunk("session_info_update", None),
+                chunk("agent_message_chunk", Some("draft")),
+                chunk("usage_update", None),
+                chunk("agent_message_chunk", Some("rewrite")),
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+            ],
+        );
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            seen,
+            [
+                pair("agent_thought_chunk", None),
+                pair("session_info_update", None),
+                pair("usage_update", None),
+                pair("agent_message_chunk", Some("rewrite")),
+                pair("reply", None),
+            ],
+            "thinking goes on live; a title update in the draft releases nothing"
+        );
+    }
+
+    #[test]
+    fn text_before_a_tool_call_or_outside_a_turn_is_kept() {
+        let mut hold = Hold::default();
+        // Outside a turn nothing waits.
+        let (seen, _) = client_sees(&mut hold, &[chunk("agent_message_chunk", Some("a"))]);
+        assert_eq!(seen, [pair("agent_message_chunk", Some("a"))]);
+        hold.from_client(&prompt(json!(1), "s1"));
+        let permission = json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
+            "params": {"sessionId": "s1"}});
+        let (seen, dropped) = client_sees(
+            &mut hold,
+            &[
+                chunk("agent_message_chunk", Some("narration")),
+                chunk("tool_call", None),
+                chunk("agent_message_chunk", Some("more")),
+                permission,
+                chunk("agent_message_chunk", None),
+                chunk("agent_message_chunk", Some("answer")),
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+            ],
+        );
+        assert_eq!(dropped, 0, "text without a message id is never dropped");
+        assert_eq!(
+            seen,
+            [
+                pair("agent_message_chunk", Some("narration")),
+                pair("tool_call", None),
+                pair("agent_message_chunk", Some("more")),
+                pair("session/request_permission", None),
+                pair("agent_message_chunk", None),
+                pair("agent_message_chunk", Some("answer")),
+                pair("reply", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subagent_started_or_an_unknown_kind_ends_the_message() {
+        // Seen in PyCharm, 2026-12-02: text, then an Agent call announced as
+        // `subagent_spawned` with no tool call, then the next message.
+        for kind in [
+            "subagent_spawned",
+            "async_task_spawned",
+            "kind_from_the_future",
+        ] {
+            let mut hold = Hold::default();
+            hold.from_client(&prompt(json!(1), "s1"));
+            let (seen, dropped) = client_sees(
+                &mut hold,
+                &[
+                    chunk("agent_message_chunk", Some("narration")),
+                    chunk("usage_update", None),
+                    chunk(kind, None),
+                    chunk("agent_message_chunk", Some("answer")),
+                    json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+                ],
+            );
+            assert_eq!(dropped, 0, "{kind}");
+            assert_eq!(seen.len(), 5, "{kind}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn text_waiting_when_the_client_steers_is_kept() {
+        let mut hold = Hold::default();
+        hold.from_client(&prompt(json!(1), "s1"));
+        client_sees(&mut hold, &[chunk("agent_message_chunk", Some("answer"))]);
+        hold.from_client(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "_session/steering",
+            "params": {"sessionId": "s1"}}),
+        );
+        let (seen, dropped) = client_sees(
+            &mut hold,
+            &[
+                chunk("agent_message_chunk", Some("reply-to-steer")),
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+            ],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            seen,
+            [
+                pair("agent_message_chunk", Some("answer")),
+                pair("agent_message_chunk", Some("reply-to-steer")),
+                pair("reply", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_steer_before_or_inside_the_answer_drops_nothing_until_the_turn_ends() {
+        let steer = json!({"jsonrpc": "2.0", "id": 9, "method": "_session/steering",
+            "params": {"sessionId": "s1"}});
+        let end =
+            |id: u64| json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}});
+        // Before any text: the answer streams with its id afterwards.
+        let mut hold = Hold::default();
+        hold.from_client(&prompt(json!(1), "s1"));
+        hold.from_client(&steer);
+        let (seen, dropped) = client_sees(
+            &mut hold,
+            &[
+                chunk("agent_message_chunk", Some("answer")),
+                chunk("agent_message_chunk", Some("reply-to-steer")),
+                end(1),
+            ],
+        );
+        assert_eq!((seen.len(), dropped), (3, 0));
+        // Between two chunks of one message.
+        let mut hold = Hold::default();
+        hold.from_client(&prompt(json!(1), "s1"));
+        client_sees(&mut hold, &[chunk("agent_message_chunk", Some("answer"))]);
+        hold.from_client(&steer);
+        let (seen, dropped) = client_sees(
+            &mut hold,
+            &[
+                chunk("agent_message_chunk", Some("answer")),
+                chunk("agent_message_chunk", Some("reply-to-steer")),
+                end(1),
+            ],
+        );
+        assert_eq!((seen.len(), dropped), (4, 0), "{seen:?}");
+        // The next turn drops again.
+        hold.from_client(&prompt(json!(2), "s1"));
+        let (_, dropped) = client_sees(
+            &mut hold,
+            &[
+                chunk("agent_message_chunk", Some("draft")),
+                chunk("agent_message_chunk", Some("rewrite")),
+                end(2),
+            ],
+        );
+        assert_eq!(dropped, 1);
+    }
+
+    #[test]
+    fn a_subagent_or_a_list_change_neither_releases_nor_replaces_the_answer() {
+        let mut hold = Hold::default();
+        hold.from_client(&prompt(json!(1), "s1"));
+        let mut subagent = chunk("agent_message_chunk", Some("toolu_1"));
+        subagent["params"]["update"]["_meta"] =
+            json!({"claudeCode": {"parentToolUseId": "toolu_1"}});
+        let list_change = json!({"jsonrpc": "2.0", "method": "_session/list/changes",
+            "params": {"sessionId": "s1"}});
+        let (seen, dropped) = client_sees(
+            &mut hold,
+            &[
+                chunk("agent_message_chunk", Some("answer")),
+                subagent,
+                list_change,
+                chunk("agent_message_chunk", Some("answer")),
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}}),
+            ],
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            seen,
+            [
+                pair("agent_message_chunk", Some("toolu_1")),
+                pair("_session/list/changes", None),
+                pair("agent_message_chunk", Some("answer")),
+                pair("agent_message_chunk", Some("answer")),
+                pair("reply", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_waits_when_the_agent_ends_is_still_sent() {
+        let mut hold = Hold::default();
+        hold.from_client(&prompt(json!(1), "s1"));
+        let (seen, _) = client_sees(&mut hold, &[chunk("agent_message_chunk", Some("a"))]);
+        assert!(seen.is_empty());
+        assert_eq!(hold.release_all().len(), 1);
     }
 
     #[test]

@@ -1,0 +1,13 @@
+# Versions follow the goose fork's workspace, so acp-features can move into it unchanged.
+[workspace]
+resolver = "2"
+members = ["crates/acp-features", "crates/acp-proxy"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.95.0"
+
+[workspace.dependencies]
+libc = "0.2.191"
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false }

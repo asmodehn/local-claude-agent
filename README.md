@@ -14,7 +14,7 @@ Two equivalent installers are provided:
 ## What the scripts do
 
 1. **Node.js** — check for Node.js >= 22; install it if missing or too old (via Homebrew/apt/nvm on macOS/Linux, or winget/choco on Windows).
-2. **Install the ACP agent** — install the pinned version of `@agentclientprotocol/claude-agent-acp` globally via npm, apply the local patches for it (see [Local patches](#local-patches)), and resolve the path to its executable/entry point.
+2. **Install the ACP agent** — install the pinned version of `@agentclientprotocol/claude-agent-acp` via npm into `~/.local/share/claude-agent-acp` on macOS / Linux (globally on Windows), apply the local patches for it (see [Local patches](#local-patches)), and resolve the path to its executable/entry point.
 3. **Claude Code CLI (auth)** — check for the local `claude` CLI, offering to install it if missing, and point the agent at it (`CLAUDE_CODE_EXECUTABLE`, see [Which Claude Code runs](#which-claude-code-runs)). Authentication is done by logging in to this CLI (`claude`), reusing your existing Claude subscription/plan rather than requiring JetBrains AI credits or a paid API key. As a fallback, if no CLI login is found but `ANTHROPIC_API_KEY` is set in the environment, the script asks before embedding it in plaintext in the config file — this is not the default or recommended path.
 4. **Register the agent** — write/merge an entry into the JetBrains ACP config (`~/.jetbrains/acp.json` on macOS/Linux, `%USERPROFILE%\.jetbrains\acp.json` on Windows), pointing it at the installed agent binary. Existing config is backed up first (`acp.json.bak.<timestamp>`) and merged rather than overwritten, so other configured agents are preserved.
 5. **Detect installed JetBrains IDEs** — best-effort, informational scan of common install locations (Toolbox, `/Applications`, `Program Files`, etc.) to confirm a compatible IDE is present. This step never fails the script.
@@ -80,9 +80,9 @@ The macOS/Linux installer applies patches with `patch` (no fuzz, offsets allowed
 
 After patching, the installers check that `dist/acp-agent.js` still parses and run each `*.check.mjs` in the version's folder against the installed package; a check proves its patch's fix actually behaves, since a hunk can apply in the wrong place and still report success. A failing check stops the installer. They also check that every patch is still detected as applied once all are in: a re-run relies on that, so patches that change each other's lines must be merged into one, and the installer stops if they are not.
 
-`CLAUDE_AGENT_ACP_VERSION` is handed to npm as the version spec, so it can also name a tag, a directory or a git URL: only point it at code you trust, as the install may run under `sudo`.
+`CLAUDE_AGENT_ACP_VERSION` is handed to npm as the version spec, so it can also name a tag, a directory or a git URL: only point it at code you trust.
 
-`npm update -g` or a manual reinstall replaces the patched files: re-run the installer afterwards.
+An `npm update` of that folder or a manual reinstall replaces the patched files: re-run the installer afterwards.
 
 | Patch | Fixes | Upstream |
 | --- | --- | --- |

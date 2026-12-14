@@ -14,7 +14,7 @@ Two equivalent installers are provided:
 ## What the scripts do
 
 1. **Node.js** — check for Node.js >= 22; install it if missing or too old (via Homebrew/apt/nvm on macOS/Linux, or winget/choco on Windows).
-2. **Install the ACP agent** — install the pinned version of `@agentclientprotocol/claude-agent-acp` globally via npm, apply the local patches for it (see [Local patches](#local-patches)), and resolve the path to its executable/entry point.
+2. **Install the ACP agent** — install the pinned version of `@agentclientprotocol/claude-agent-acp` via npm into `~/.local/share/claude-agent-acp` on macOS / Linux (globally on Windows), apply the local patches for it (see [Local patches](#local-patches)), and resolve the path to its executable/entry point.
 3. **Claude Code CLI (auth)** — check for the local `claude` CLI, offering to install it if missing, and point the agent at it (`CLAUDE_CODE_EXECUTABLE`, see [Which Claude Code runs](#which-claude-code-runs)). Authentication is done by logging in to this CLI (`claude`), reusing your existing Claude subscription/plan rather than requiring JetBrains AI credits or a paid API key. As a fallback, if no CLI login is found but `ANTHROPIC_API_KEY` is set in the environment, the script asks before embedding it in plaintext in the config file — this is not the default or recommended path.
 4. **Register the agent** — write/merge an entry into the JetBrains ACP config (`~/.jetbrains/acp.json` on macOS/Linux, `%USERPROFILE%\.jetbrains\acp.json` on Windows), pointing it at the installed agent binary. Existing config is backed up first (`acp.json.bak.<timestamp>`) and merged rather than overwritten, so other configured agents are preserved.
 5. **Detect installed JetBrains IDEs** — best-effort, informational scan of common install locations (Toolbox, `/Applications`, `Program Files`, etc.) to confirm a compatible IDE is present. This step never fails the script.
@@ -80,15 +80,16 @@ The macOS/Linux installer applies patches with `patch` (no fuzz, offsets allowed
 
 After patching, the installers check that `dist/acp-agent.js` still parses and run each `*.check.mjs` in the version's folder against the installed package; a check proves its patch's fix actually behaves, since a hunk can apply in the wrong place and still report success. A failing check stops the installer. They also check that every patch is still detected as applied once all are in: a re-run relies on that, so patches that change each other's lines must be merged into one, and the installer stops if they are not.
 
-`CLAUDE_AGENT_ACP_VERSION` is handed to npm as the version spec, so it can also name a tag, a directory or a git URL: only point it at code you trust, as the install may run under `sudo`.
+`CLAUDE_AGENT_ACP_VERSION` is handed to npm as the version spec, so it can also name a tag, a directory or a git URL: only point it at code you trust.
 
-`npm update -g` or a manual reinstall replaces the patched files: re-run the installer afterwards.
+An `npm update` of that folder or a manual reinstall replaces the patched files: re-run the installer afterwards.
 
 | Patch | Fixes | Upstream |
 | --- | --- | --- |
 | `0.101.0/0002-close-unanswered-server-tool-calls.patch` (check: `server-tools-close.check.mjs`) | the same error for an advisor call whose result never arrives (a message sent while it runs, or a client tool call earlier in the same response) | not submitted, analysis in `docs/upstream-pr-abandoned-server-tool.md` |
 | `0.101.0/advisor-settles.check.mjs` (no patch) | checks that turns calling the advisor tool still end normally, fixed upstream in 0.97.0 | [PR #1247](https://github.com/agentclientprotocol/claude-agent-acp/pull/1247), merged |
 | `0.101.0/0003-api-key-fallback.patch` (checks: `credential-rotation.check.mjs`, `model-deny.check.mjs`, `credential-return.check.mjs`) | not a bug fix, a local feature: when the subscription or an API key runs out of quota, sessions move to the next key of a list, refuse a deny list of models there, and return to the subscription once its limit has reset (see [API key fallback](#api-key-fallback)) | local only |
+| `0.101.0/0004-credential-relay.patch` (check: `credential-relay.check.mjs`) | not a bug fix, a local feature, opt-in with `CLAUDE_ACP_CREDENTIAL_RELAY=1` in the agent entry's env: each chat reaches the API through a loopback relay in the agent, the groundwork for changing a chat's credential without restarting its Claude Code. It forwards every request unchanged and logs refused answers (`relay_refused`); `CLAUDE_ACP_RELAY_TRACE=1` also logs every request (`relay_request`). The `/ultrareview` command is unavailable in chats that use the relay | local only |
 | `0.90.0/0001-settle-advisor-tool-results.patch` (check: `advisor-settles.check.mjs`) | previous pin: turns that call the advisor tool fail with "Claude ended the turn without returning results for tool calls: srvtoolu_…", and JetBrains then kills the agent | [PR #1247](https://github.com/agentclientprotocol/claude-agent-acp/pull/1247), draft comment in `docs/upstream-pr-1247-comment.md` |
 | `0.90.0/0002-close-unanswered-server-tool-calls.patch` (check: `server-tools-close.check.mjs`) | previous pin: 0002 above, for 0.90.0 | as above |
 | `0.90.0/0003-api-key-fallback.patch` (same checks) | previous pin: 0003 for 0.90.0, without the hold while work runs | local only |

@@ -10,7 +10,7 @@
 # What it does:
 #   1. Checks/installs Node.js >= 22 (required by the package).
 #   2. Installs the pinned version of @agentclientprotocol/claude-agent-acp
-#      globally via npm (override with CLAUDE_AGENT_ACP_VERSION=<version>), then
+#      into ~/.local/share/claude-agent-acp via npm (override with CLAUDE_AGENT_ACP_VERSION=<version>), then
 #      applies the local fixes stored in patches/claude-agent-acp/<version>/.
 #   3. Checks for the Claude Code CLI (used for auth) and offers to install it.
 #   4. Registers the agent in ~/.jetbrains/acp.json, merging with any
@@ -25,6 +25,7 @@ PINNED_VERSION="0.101.0"
 AGENT_VERSION="${CLAUDE_AGENT_ACP_VERSION:-${PINNED_VERSION}}"
 PATCH_ROOT="${SCRIPT_DIR}/patches/claude-agent-acp"
 BIN_NAME="claude-agent-acp"
+AGENT_PREFIX="${HOME}/.local/share/claude-agent-acp"
 AGENT_DISPLAY_NAME="Claude Agent (ACP)"
 MIN_NODE_MAJOR=22
 CONFIG_DIR="${HOME}/.jetbrains"
@@ -86,12 +87,10 @@ ok "npm $(npm -v) OK"
 # 2. Install the ACP agent package
 # ---------------------------------------------------------------------------
 
-info "Installing ${PACKAGE}@${AGENT_VERSION} globally via npm..."
-if ! npm install -g "${PACKAGE}@${AGENT_VERSION}"; then
-  warn "Global npm install failed (this is often a permissions issue with a system Node.js install)."
-  warn "Retrying with sudo..."
-  sudo npm install -g "${PACKAGE}@${AGENT_VERSION}" || fail "Failed to install ${PACKAGE}@${AGENT_VERSION}. Consider using nvm to manage Node.js so global installs don't need sudo."
-fi
+# In the user's own folder, never the system Node's global one: no sudo, and the
+# patched files belong to the user, like the Codex adapter's in ~/.local/share/codex-acp.
+info "Installing ${PACKAGE}@${AGENT_VERSION} into ${AGENT_PREFIX} via npm..."
+npm install --prefix "${AGENT_PREFIX}" "${PACKAGE}@${AGENT_VERSION}" || fail "Failed to install ${PACKAGE}@${AGENT_VERSION} into ${AGENT_PREFIX}."
 ok "${PACKAGE}@${AGENT_VERSION} installed"
 
 # ---------------------------------------------------------------------------
@@ -104,7 +103,7 @@ ok "${PACKAGE}@${AGENT_VERSION} installed"
 # be there.
 
 apply_patches() {
-  local pkg_dir="$1" installed_version="$2" patch_dir source_version patches run=() opts=(-p1 -F0 -s -f)
+  local pkg_dir="$1" installed_version="$2" patch_dir source_version patches opts=(-p1 -F0 -s -f)
   if [[ -d "${PATCH_ROOT}/${installed_version}" ]]; then
     source_version="${installed_version}"
   else
@@ -123,7 +122,6 @@ apply_patches() {
     return
   fi
   command -v patch >/dev/null 2>&1 || fail "The 'patch' command is required to apply ${patch_dir}/*.patch."
-  [[ -w "${pkg_dir}/dist" ]] || run=(sudo)
   # GNU patch leaves a .orig backup when a hunk applies at an offset; BSD patch
   # only backs up when asked to.
   if patch --version 2>/dev/null | grep -q 'GNU patch'; then
@@ -139,7 +137,7 @@ apply_patches() {
         warn "Patch ${name}, made for ${source_version}, is already present in ${installed_version}: check whether upstream shipped the fix."
       fi
     elif patch "${opts[@]}" -d "${pkg_dir}" --dry-run <"$p" >/dev/null 2>&1; then
-      ${run[@]+"${run[@]}"} patch "${opts[@]}" -d "${pkg_dir}" <"$p" || fail "Patch ${name} passed its dry run but failed to apply to ${pkg_dir}."
+      patch "${opts[@]}" -d "${pkg_dir}" <"$p" || fail "Patch ${name} passed its dry run but failed to apply to ${pkg_dir}."
       if [[ "${source_version}" == "${installed_version}" ]]; then
         ok "Applied patch ${name}"
       else
@@ -165,19 +163,12 @@ apply_patches() {
   done
 }
 
-AGENT_PATH="$(command -v "${BIN_NAME}" 2>/dev/null || true)"
-if [[ -z "${AGENT_PATH}" ]]; then
-  NPM_GLOBAL_BIN="$(npm prefix -g)/bin"
-  if [[ -x "${NPM_GLOBAL_BIN}/${BIN_NAME}" ]]; then
-    AGENT_PATH="${NPM_GLOBAL_BIN}/${BIN_NAME}"
-  fi
-fi
-[[ -n "${AGENT_PATH}" ]] || fail "Could not locate the installed '${BIN_NAME}' executable after installation."
+AGENT_PATH="${AGENT_PREFIX}/node_modules/.bin/${BIN_NAME}"
+[[ -x "${AGENT_PATH}" ]] || fail "Could not locate the installed '${BIN_NAME}' executable at ${AGENT_PATH}."
 ok "Resolved agent executable: ${AGENT_PATH}"
 
 # Patch the package the IDE will launch: the executable links to
-# <package>/dist/index.js. `npm root -g` can name another copy when the install
-# fell back to sudo and root's npm prefix differs from this user's.
+# <package>/dist/index.js.
 PKG_DIR="$(node -p 'require("path").resolve(require("fs").realpathSync(process.argv[1]), "../..")' "${AGENT_PATH}")"
 [[ -f "${PKG_DIR}/package.json" ]] || fail "Could not find the package behind ${AGENT_PATH} (expected ${PKG_DIR}/package.json)."
 [[ "$(node -p 'require(process.argv[1]).name' "${PKG_DIR}/package.json")" == "${PACKAGE}" ]] || fail "${AGENT_PATH} does not belong to ${PACKAGE} (resolved to ${PKG_DIR})."

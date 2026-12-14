@@ -36,8 +36,9 @@ fn write_entry(log: &Log, mut entry: serde_json::Value) {
         .unwrap_or(0)
         .into();
     entry["pid"] = std::process::id().into();
+    // One write per entry: proxies sharing the log append whole lines, never interleaved parts.
     if let Ok(mut file) = recorder.file.lock() {
-        let _ = writeln!(file, "{entry}");
+        let _ = file.write_all(format!("{entry}\n").as_bytes());
     }
 }
 

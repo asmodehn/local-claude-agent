@@ -102,7 +102,7 @@ try {
   const [agent, file, extra, ...rest] = args;
   if (!Object.hasOwn(agentNames, agent) || !file || rest.length ||
       (agent === "opencode" && extra !== undefined) || (agent === "claude" && !extra)) {
-    throw new Error("Usage: node register-acp-agent.mjs [--proxy <acp-proxy>] codex <codex-acp> [codex] | opencode <opencode>");
+    throw new Error("Usage: node register-acp-agent.mjs [--proxy <acp-proxy>] claude <claude-agent-acp> <log-dir> | codex <codex-acp> [codex] | opencode <opencode>");
   }
   const configFile = join(homedir(), ".jetbrains", "acp.json");
   const name = proxy ? `${agentNames[agent]} via proxy` : agentNames[agent];
